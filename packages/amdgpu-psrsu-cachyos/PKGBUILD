@@ -90,10 +90,10 @@ package() {
   zstd -T0 -19 -f "${srcdir}/amdgpu.stripped.ko" -o "${srcdir}/amdgpu.ko.zst"
 
   install -Dm644 "${srcdir}/amdgpu.ko.zst" \
-    "${pkgdir}/usr/lib/modules/${_kver}/updates/amdgpu.ko.zst"
+    "${pkgdir}/usr/lib/modules/${_kver}/extramodules/amdgpu.ko.zst"
 
   install -Dm644 /dev/stdin "${pkgdir}/etc/depmod.d/amdgpu-psrsu.conf" << 'CONF_EOF'
-override amdgpu * updates
+override amdgpu * extramodules
 CONF_EOF
 
   install -Dm644 /dev/stdin "${pkgdir}/etc/modprobe.d/amdgpu-psrsu.conf" << 'CONF_EOF'
