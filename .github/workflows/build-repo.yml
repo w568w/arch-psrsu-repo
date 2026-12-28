@@ -292,6 +292,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    env:
+      HAS_GPG_KEY: ${{ secrets.REPO_GPG_PRIVATE_KEY != '' }}
     container:
       image: archlinux:base-devel
     steps:
@@ -315,7 +317,7 @@ jobs:
 
       - name: Import GPG key
         id: import_gpg
-        if: ${{ secrets.REPO_GPG_PRIVATE_KEY != '' }}
+        if: env.HAS_GPG_KEY == 'true'
         uses: crazy-max/ghaction-import-gpg@v7
         with:
           gpg_private_key: ${{ secrets.REPO_GPG_PRIVATE_KEY }}
