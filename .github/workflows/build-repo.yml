@@ -139,7 +139,7 @@ jobs:
         run: |
           mkdir -p /home/builder/.ccache
           chown -R builder:builder /home/builder/.ccache
-          sudo -u builder -E bash -euo pipefail << 'BUILDER_EOF'
+          sudo -u builder -H -E bash -euo pipefail << 'BUILDER_EOF'
           cd "${GITHUB_WORKSPACE}/packages/amdgpu-psrsu-cachyos"
           makepkg -f --noconfirm
           ccache -s
@@ -208,7 +208,7 @@ jobs:
           mkdir -p /home/builder/.ccache
           chown -R builder:builder /home/builder/.ccache
           export CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
-          sudo -u builder -E bash -euo pipefail << 'BUILDER_EOF'
+          sudo -u builder -H -E bash -euo pipefail << 'BUILDER_EOF'
           rm -rf /tmp/kwin-build
           # Arch GitLab encodes ':' in tag names as '-'
           KWIN_TAG="${KWIN_VER//:/-}"
