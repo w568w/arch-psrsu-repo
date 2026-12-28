@@ -1,0 +1,102 @@
+# Maintainer: w568w
+# Out-of-tree build of patched in-tree amdgpu module for linux-cachyos (x86_64_v4).
+# CI injects AMDGPU_KPKGVER / AMDGPU_KPKGREL / AMDGPU_KTAGREL / AMDGPU_PKGREL automatically;
+# local builds dynamically derive target kernel version from installed linux-cachyos-headers.
+
+pkgname=amdgpu-psrsu-cachyos
+_headers_ver="$(LC_ALL=C pacman -Q linux-cachyos-headers 2>/dev/null | awk '{print $2}' || true)"
+_kpkgver="${AMDGPU_KPKGVER:-${_headers_ver%-*}}"
+_kpkgrel="${AMDGPU_KPKGREL:-${_headers_ver##*-}}"
+_kver="$(grep -hE "^${_kpkgver}-${_kpkgrel}-" /usr/lib/modules/*/build/include/config/kernel.release 2>/dev/null | head -n1 || true)"
+: "${_kver:=${_kpkgver}-${_kpkgrel}-cachyos}"
+
+pkgver="${_kpkgver}.${_kpkgrel}"
+pkgrel="${AMDGPU_PKGREL:-1}"
+pkgdesc="Patched amdgpu module with PSR-SU & DMUB hang fixes for linux-cachyos ${_kver}"
+arch=('x86_64' 'x86_64_v4')
+url="https://github.com/CachyOS/linux"
+license=('GPL-2.0-only')
+makedepends=(
+  "linux-cachyos-headers=${_kpkgver}-${_kpkgrel}"
+  'clang'
+  'lld'
+  'llvm'
+  'git'
+  'zstd'
+)
+backup=('etc/modprobe.d/amdgpu-psrsu.conf')
+install=amdgpu-psrsu.install
+options=('!strip' '!debug')
+source=('amdgpu-psrsu.patch')
+sha256sums=('SKIP')
+
+prepare() {
+  if [[ -z "${_kpkgver}" || -z "${_kpkgrel}" ]]; then
+    echo "ERROR: Set AMDGPU_KPKGVER/AMDGPU_KPKGREL or install linux-cachyos-headers first." >&2
+    return 1
+  fi
+
+  local tagrel="${AMDGPU_KTAGREL:-}"
+  if [[ -z "${tagrel}" ]]; then
+    tagrel="$(
+      git ls-remote --tags --refs https://github.com/CachyOS/linux.git "refs/tags/cachyos-${_kpkgver}-*" \
+        | awk -F"cachyos-${_kpkgver}-" '{print $2}' \
+        | awk -v max="${_kpkgrel}" '$1 ~ /^[0-9]+$/ && $1 <= max {print $1}' \
+        | sort -n | tail -n1
+    )"
+    : "${tagrel:=${_kpkgrel}}"
+  fi
+
+  local tag="cachyos-${_kpkgver}-${tagrel}"
+  rm -rf "${srcdir}/linux-src"
+
+  # Sparse shallow clone: fetch only drivers/gpu (~tens of MB instead of full kernel tree)
+  git clone --depth 1 --filter=blob:none --sparse \
+    --branch "${tag}" \
+    https://github.com/CachyOS/linux.git "${srcdir}/linux-src"
+  git -C "${srcdir}/linux-src" sparse-checkout set drivers/gpu
+
+  patch -d "${srcdir}/linux-src" -p1 -N < "${srcdir}/amdgpu-psrsu.patch"
+}
+
+build() {
+  cd "${srcdir}/linux-src"
+  unset KBUILD_MODPOST_WARN KBUILD_MODPOST_NOFINAL
+
+  make -C "/usr/lib/modules/${_kver}/build" \
+    M="${PWD}/drivers/gpu/drm/amd/amdgpu" \
+    LLVM=1 \
+    KCFLAGS="-I${PWD}/drivers/gpu" \
+    -j"$(nproc)" \
+    modules
+
+  local ko="drivers/gpu/drm/amd/amdgpu/amdgpu.ko"
+  local built_vm target_vm
+  built_vm="$(modinfo -F vermagic "${ko}")"
+  target_vm="$(cat "/usr/lib/modules/${_kver}/build/include/config/kernel.release")"
+  if [[ "${built_vm}" != "${target_vm} "* ]]; then
+    echo "ERROR: vermagic mismatch: built='${built_vm}', expected prefix='${target_vm} '" >&2
+    return 1
+  fi
+}
+
+package() {
+  # Declared inside package() so CI only needs linux-cachyos-headers at build time,
+  # while pacman enforces an exact kernel version lock at install/upgrade time.
+  depends=("linux-cachyos=${_kpkgver}-${_kpkgrel}")
+
+  local ko="${srcdir}/linux-src/drivers/gpu/drm/amd/amdgpu/amdgpu.ko"
+  llvm-strip --strip-debug "${ko}" -o "${srcdir}/amdgpu.stripped.ko"
+  zstd -T0 -19 -f "${srcdir}/amdgpu.stripped.ko" -o "${srcdir}/amdgpu.ko.zst"
+
+  install -Dm644 "${srcdir}/amdgpu.ko.zst" \
+    "${pkgdir}/usr/lib/modules/${_kver}/updates/amdgpu.ko.zst"
+
+  install -Dm644 /dev/stdin "${pkgdir}/etc/depmod.d/amdgpu-psrsu.conf" << 'CONF_EOF'
+override amdgpu * updates
+CONF_EOF
+
+  install -Dm644 /dev/stdin "${pkgdir}/etc/modprobe.d/amdgpu-psrsu.conf" << 'CONF_EOF'
+options amdgpu damageclips=1 dcfeaturemask=0x82 freesync_video=1
+CONF_EOF
+}

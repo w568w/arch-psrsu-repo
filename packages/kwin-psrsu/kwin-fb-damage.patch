@@ -1,0 +1,184 @@
+--- a/src/backends/drm/drm_layer.h
++++ b/src/backends/drm/drm_layer.h
+@@ -17,6 +17,7 @@
+ namespace KWin
+ {
+ 
++class DrmBlob;
+ class SurfaceItem;
+ class DrmFramebuffer;
+ class GLTexture;
+@@ -44,6 +45,10 @@
+     virtual std::shared_ptr<DrmFramebuffer> currentBuffer() const = 0;
+ 
+     DrmPlane *plane() const;
++    virtual std::shared_ptr<DrmBlob> takeDamageBlob()
++    {
++        return nullptr;
++    }
+ 
+ protected:
+     DrmPipeline *pipeline() const;
+--- a/src/backends/drm/drm_egl_layer.h
++++ b/src/backends/drm/drm_egl_layer.h
+@@ -21,6 +21,7 @@
+ 
+ class EglGbmBackend;
+ class DrmPlane;
++class DrmConnectorMode;
+ 
+ class EglGbmLayer : public DrmPipelineLayer
+ {
+@@ -33,12 +34,24 @@
+     bool preparePresentationTest() override;
+     std::shared_ptr<DrmFramebuffer> currentBuffer() const override;
+     void releaseBuffers() override;
++    std::shared_ptr<DrmBlob> takeDamageBlob() override;
+ 
+ private:
+     bool earlyScanoutChecks() override;
+     bool importScanoutBuffer(GraphicsBuffer *buffer, FileDescriptor &&syncFd, const std::shared_ptr<OutputFrame> &frame) override;
+     SurfaceItem *presentedDirectScanoutItem() const override;
+ 
++    struct RenderedFrame
++    {
++        std::weak_ptr<DrmFramebuffer> buffer;
++        std::weak_ptr<DrmConnectorMode> mode;
++        Rect source;
++        Rect target;
++        qreal scale;
++        QSize size;
++    };
++    std::optional<RenderedFrame> m_lastRender;
++    Region m_scanoutDamage;
+     EglGbmLayerSurface m_surface;
+     std::shared_ptr<DrmFramebuffer> m_scanoutBuffer;
+ };
+--- a/src/backends/drm/drm_egl_layer.cpp
++++ b/src/backends/drm/drm_egl_layer.cpp
+@@ -11,6 +11,7 @@
+ #include "core/iccprofile.h"
+ #include "core/renderdevice.h"
+ #include "drm_backend.h"
++#include "drm_blob.h"
+ #include "drm_buffer.h"
+ #include "drm_crtc.h"
+ #include "drm_egl_backend.h"
+@@ -22,6 +23,7 @@
+ #include "wayland/surface.h"
+ 
+ #include <drm_fourcc.h>
++#include <drm_mode.h>
+ #include <errno.h>
+ #include <gbm.h>
+ #include <unistd.h>
+@@ -71,11 +73,68 @@
+ 
+ bool EglGbmLayer::endFrame(const Region &renderedDeviceRegion, const Region &damagedDeviceRegion, OutputFrame *frame)
+ {
+-    return m_surface.endRendering(damagedDeviceRegion, frame);
++    static const bool enabled = qgetenv("KWIN_DRM_FB_DAMAGE") == "1";
++    const bool ok = m_surface.endRendering(damagedDeviceRegion, frame);
++    if (!enabled || !m_plane || !m_plane->fbDamage.isValid() || type() != OutputLayerType::Primary) {
++        return ok;
++    }
++
++    m_scanoutDamage = {};
++    const auto previous = std::exchange(m_lastRender, std::nullopt);
++    const auto fb = currentBuffer();
++    const auto src = sourceRect().toRect();
++    if (!ok || !frame || !fb || !fb->buffer() || !pipeline() || pipeline()->needsModeset()
++        || bufferTransform() != OutputTransform::Normal || offloadTransform() != OutputTransform::Normal
++        || drmOutput()->transform() != OutputTransform::Normal || sourceRect() != src
++        || src.isEmpty() || src.size() != targetRect().size()) {
++        return ok;
++    }
++    const Rect bounds(QPoint(), fb->buffer()->size());
++    if (!bounds.contains(src)) {
++        return ok;
++    }
++    m_lastRender = RenderedFrame{fb, pipeline()->mode(), src, targetRect(), drmOutput()->scale(), bounds.size()};
++    // A queued, dropped or replaced frame is not a valid scanout baseline.
++    const auto displayed = m_plane->currentBuffer();
++    if (!previous || !displayed || previous->buffer.lock() != displayed
++        || previous->mode.lock() != pipeline()->mode() || previous->scale != drmOutput()->scale()
++        || previous->source != src || previous->target != targetRect() || previous->size != bounds.size()) {
++        return ok;
++    }
++
++    // Surface damage is already in layer-local device pixels, including output scale.
++    // renderedDeviceRegion additionally contains buffer-age repairs.
++    m_scanoutDamage = damagedDeviceRegion.intersected(Rect(QPoint(), src.size()))
++                          .translated(src.topLeft()).intersected(bounds);
++    return ok;
++}
++
++std::shared_ptr<DrmBlob> EglGbmLayer::takeDamageBlob()
++{
++    const Region damage = std::exchange(m_scanoutDamage, Region());
++    if (damage.isEmpty() || !m_lastRender || m_lastRender->buffer.lock() != currentBuffer()) {
++        return nullptr;
++    }
++    drm_mode_rect clips[3];
++    uint32_t count = 0;
++    for (const auto &rect : damage.rects()) {
++        if (rect.isEmpty()) {
++            continue;
++        }
++        if (count == 3) {
++            const auto box = damage.boundingRect();
++            clips[0] = {box.left(), box.top(), box.right(), box.bottom()};
++            count = 1;
++            break;
++        }
++        clips[count++] = {rect.left(), rect.top(), rect.right(), rect.bottom()};
++    }
++    return count ? DrmBlob::create(gpu(), clips, count * sizeof(clips[0])) : nullptr;
+ }
+ 
+ bool EglGbmLayer::preparePresentationTest()
+ {
++    m_scanoutDamage = {};
+     if (m_type != OutputLayerType::Primary && drmOutput()->shouldDisableNonPrimaryPlanes()) {
+         return false;
+     }
+@@ -139,6 +198,8 @@
+ {
+     m_scanoutBuffer = gpu()->importBuffer(buffer, std::move(syncFd));
+     if (m_scanoutBuffer) {
++        m_lastRender.reset();
++        m_scanoutDamage = {};
+         m_surface.forgetDamage(); // TODO: Use absolute frame sequence numbers for indexing the DamageJournal. It's more flexible and less error-prone
+     }
+     return m_scanoutBuffer != nullptr;
+@@ -157,6 +218,8 @@
+ void EglGbmLayer::releaseBuffers()
+ {
+     m_scanoutBuffer.reset();
++    m_lastRender.reset();
++    m_scanoutDamage = {};
+     m_surface.destroyResources();
+ }
+ 
+--- a/src/backends/drm/drm_pipeline.cpp
++++ b/src/backends/drm/drm_pipeline.cpp
+@@ -75,9 +75,18 @@
+         }
+         for (const auto layer : layersToUpdate) {
+             const auto pipelineLayer = static_cast<DrmPipelineLayer *>(layer);
+-            ret = prepareAtomicPlane(partialUpdate.get(), pipelineLayer->plane(), pipelineLayer, frame);
++            auto plane = pipelineLayer->plane();
++            ret = prepareAtomicPlane(partialUpdate.get(), plane, pipelineLayer, frame);
+             if (!ret) {
+                 return ret;
++            }
++            // Only real non-modeset updates can consume inter-frame damage.
++            // prepareAtomicPlane sets zero for tests, modesets and all fallbacks.
++            if (pipelineLayer->isEnabled() && plane->fbDamage.isValid() && !needsModeset()
++                && !m_pending.needsModesetProperties && !partialUpdate->isTearing()) {
++                if (auto blob = pipelineLayer->takeDamageBlob()) {
++                    partialUpdate->addBlob(plane->fbDamage, blob);
++                }
+             }
+         }
+         if (layersToUpdate.isEmpty()) {

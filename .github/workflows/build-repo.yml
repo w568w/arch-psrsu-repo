@@ -1,0 +1,393 @@
+name: Build PSR-SU Pacman Repo
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'packages/**'
+      - 'scripts/**'
+      - '.github/workflows/build-repo.yml'
+  workflow_dispatch:
+    inputs:
+      force_amdgpu:
+        description: 'Force rebuild amdgpu-psrsu-cachyos'
+        type: boolean
+        default: false
+      force_kwin:
+        description: 'Force rebuild kwin-psrsu'
+        type: boolean
+        default: false
+      amdgpu_pkgrel:
+        description: 'Override amdgpu-psrsu-cachyos pkgrel (blank = auto-bump)'
+        type: string
+        default: ''
+      kwin_rel:
+        description: 'Override kwin-psrsu .<N> suffix (blank = auto-bump from 1)'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-psrsu-repo
+  cancel-in-progress: false
+
+env:
+  REPO_NAME: psrsu
+  RELEASE_TAG: repo
+
+jobs:
+  check-updates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      linux_cachyos: ${{ steps.check.outputs.linux_cachyos }}
+      kpkgver: ${{ steps.check.outputs.kpkgver }}
+      kpkgrel: ${{ steps.check.outputs.kpkgrel }}
+      ktagrel: ${{ steps.check.outputs.ktagrel }}
+      kwin: ${{ steps.check.outputs.kwin }}
+      amdgpu_pkgrel: ${{ steps.check.outputs.amdgpu_pkgrel }}
+      kwin_rel: ${{ steps.check.outputs.kwin_rel }}
+      build_amdgpu: ${{ steps.check.outputs.build_amdgpu }}
+      build_kwin: ${{ steps.check.outputs.build_kwin }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check upstream versions and release assets
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          INPUT_FORCE_AMDGPU: ${{ inputs.force_amdgpu || 'false' }}
+          INPUT_FORCE_KWIN: ${{ inputs.force_kwin || 'false' }}
+          OVERRIDE_AMDGPU_PKGREL: ${{ inputs.amdgpu_pkgrel || '' }}
+          OVERRIDE_KWIN_REL: ${{ inputs.kwin_rel || '' }}
+        run: |
+          FORCE_AMDGPU="${INPUT_FORCE_AMDGPU}"
+          FORCE_KWIN="${INPUT_FORCE_KWIN}"
+
+          # On push to main, rebuild whichever package directory was touched
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            if [[ -z "${EVENT_BEFORE}" || "${EVENT_BEFORE}" =~ ^0+$ ]]; then
+              FORCE_AMDGPU=true
+              FORCE_KWIN=true
+            else
+              CHANGED="$(git diff --name-only "${EVENT_BEFORE}" HEAD)"
+              grep -q '^packages/amdgpu-psrsu-cachyos/' <<< "${CHANGED}" && FORCE_AMDGPU=true
+              grep -q '^packages/kwin-psrsu/' <<< "${CHANGED}" && FORCE_KWIN=true
+            fi
+          fi
+
+          FORCE_AMDGPU="${FORCE_AMDGPU}" \
+          FORCE_KWIN="${FORCE_KWIN}" \
+          bash scripts/check-upstream.sh
+
+  build-amdgpu:
+    needs: check-updates
+    if: needs.check-updates.outputs.build_amdgpu == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup build environment
+        env:
+          KPKGVER: ${{ needs.check-updates.outputs.kpkgver }}
+          KPKGREL: ${{ needs.check-updates.outputs.kpkgrel }}
+        run: |
+          bash scripts/setup-cachyos-repo.sh
+          pacman -S --noconfirm --needed \
+            "linux-cachyos-headers=${KPKGVER}-${KPKGREL}" \
+            clang lld llvm ccache git zstd sudo kmod
+          mkdir -p /etc/makepkg.conf.d
+          cat << 'MAKEPKG_EOF' > /etc/makepkg.conf.d/99-psrsu.conf
+          BUILDENV+=(ccache)
+          MAKEPKG_EOF
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          chown -R builder:builder packages/amdgpu-psrsu-cachyos
+
+      - name: Cache ccache for amdgpu
+        uses: actions/cache@v4
+        with:
+          path: /home/builder/.ccache
+          key: amdgpu-ccache-${{ needs.check-updates.outputs.linux_cachyos }}-${{ hashFiles('packages/amdgpu-psrsu-cachyos/amdgpu-psrsu.patch') }}
+          restore-keys: |
+            amdgpu-ccache-${{ needs.check-updates.outputs.linux_cachyos }}-
+            amdgpu-ccache-
+
+      - name: Build amdgpu-psrsu-cachyos package
+        env:
+          AMDGPU_KPKGVER: ${{ needs.check-updates.outputs.kpkgver }}
+          AMDGPU_KPKGREL: ${{ needs.check-updates.outputs.kpkgrel }}
+          AMDGPU_KTAGREL: ${{ needs.check-updates.outputs.ktagrel }}
+          AMDGPU_PKGREL: ${{ needs.check-updates.outputs.amdgpu_pkgrel }}
+          CCACHE_DIR: /home/builder/.ccache
+          CCACHE_NOHASHDIR: '1'
+          CCACHE_SLOPPINESS: time_macros
+          CCACHE_MAXSIZE: 1G
+        run: |
+          mkdir -p /home/builder/.ccache
+          chown -R builder:builder /home/builder/.ccache
+          sudo -u builder -E bash -euo pipefail << 'BUILDER_EOF'
+          cd "${GITHUB_WORKSPACE}/packages/amdgpu-psrsu-cachyos"
+          makepkg -f --noconfirm
+          ccache -s
+          BUILDER_EOF
+          mkdir -p out-amdgpu
+          cp packages/amdgpu-psrsu-cachyos/*.pkg.tar.zst out-amdgpu/
+
+      - name: Upload amdgpu package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-amdgpu
+          path: out-amdgpu/*.pkg.tar.zst
+          if-no-files-found: error
+
+  build-kwin:
+    needs: check-updates
+    if: needs.check-updates.outputs.build_kwin == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup build environment
+        run: |
+          if grep -qE '^#?ParallelDownloads' /etc/pacman.conf; then
+            sed -i 's/^#\?ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+          else
+            sed -i '/^\[options\]/a ParallelDownloads = 10' /etc/pacman.conf
+          fi
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed git sudo ccache
+          mkdir -p /etc/makepkg.conf.d
+          cat << 'MAKEPKG_EOF' > /etc/makepkg.conf.d/99-psrsu.conf
+          CFLAGS="${CFLAGS/-march=x86-64 -mtune=generic/-march=x86-64-v4}"
+          CXXFLAGS="${CXXFLAGS/-march=x86-64 -mtune=generic/-march=x86-64-v4}"
+          MAKEFLAGS="-j$(nproc)"
+          BUILDENV+=(ccache)
+          OPTIONS+=(!debug)
+          MAKEPKG_EOF
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+
+      - name: Cache ccache for kwin
+        uses: actions/cache@v4
+        with:
+          path: /home/builder/.ccache
+          key: kwin-ccache-${{ needs.check-updates.outputs.kwin }}-${{ hashFiles('packages/kwin-psrsu/kwin-fb-damage.patch') }}
+          restore-keys: |
+            kwin-ccache-${{ needs.check-updates.outputs.kwin }}-
+            kwin-ccache-
+
+      - name: Clone exact upstream kwin tag, patch and build
+        env:
+          KWIN_VER: ${{ needs.check-updates.outputs.kwin }}
+          KWIN_REL: ${{ needs.check-updates.outputs.kwin_rel }}
+          CCACHE_DIR: /home/builder/.ccache
+          CCACHE_NOHASHDIR: '1'
+          CCACHE_SLOPPINESS: time_macros
+          CCACHE_MAXSIZE: 1G
+        run: |
+          mkdir -p /home/builder/.ccache
+          chown -R builder:builder /home/builder/.ccache
+          export CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
+          sudo -u builder -E bash -euo pipefail << 'BUILDER_EOF'
+          rm -rf /tmp/kwin-build
+          # Arch GitLab encodes ':' in tag names as '-'
+          KWIN_TAG="${KWIN_VER//:/-}"
+          git clone --depth 1 --branch "${KWIN_TAG}" \
+            https://gitlab.archlinux.org/archlinux/packaging/packages/kwin.git /tmp/kwin-build
+
+          cd /tmp/kwin-build
+          # Fail fast if cloned PKGBUILD does not match [extra]/kwin version
+          ACTUAL_VER="$(bash -c 'source PKGBUILD; if [[ -n "${epoch:-}" ]]; then printf "%s:%s-%s" "$epoch" "$pkgver" "$pkgrel"; else printf "%s-%s" "$pkgver" "$pkgrel"; fi')"
+          if [[ "${ACTUAL_VER}" != "${KWIN_VER}" ]]; then
+            echo "ERROR: cloned kwin PKGBUILD version '${ACTUAL_VER}' != expected '${KWIN_VER}'" >&2
+            exit 1
+          fi
+
+          cp "${GITHUB_WORKSPACE}/packages/kwin-psrsu/kwin-fb-damage.patch" ./kwin-fb-damage.patch
+          PATCH_SHA="$(sha256sum ./kwin-fb-damage.patch | awk '{print $1}')"
+
+          {
+            printf '\n# --- arch-psrsu-repo overlay ---\n'
+            printf 'pkgname=kwin-psrsu\n'
+            printf 'pkgdesc+=" (PSR-SU FB_DAMAGE_CLIPS)"\n'
+            printf 'pkgrel="${pkgrel}.%s"\n' "${KWIN_REL}"
+            printf 'provides=("kwin=${pkgver}")\n'
+            printf "conflicts=('kwin')\n"
+            printf "source+=('kwin-fb-damage.patch')\n"
+            printf "sha256sums+=('%s')\n" "${PATCH_SHA}"
+            cat << 'OVERLAY_FUNCS_EOF'
+          if declare -F prepare >/dev/null; then
+            eval "_upstream_$(declare -f prepare)"
+            prepare() {
+              local pkgname=kwin
+              _upstream_prepare
+              patch -d "kwin-${pkgver}" -p1 -N < "${srcdir}/kwin-fb-damage.patch"
+            }
+          else
+            prepare() {
+              patch -d "kwin-${pkgver}" -p1 -N < "${srcdir}/kwin-fb-damage.patch"
+            }
+          fi
+          if declare -F build >/dev/null; then
+            eval "_upstream_$(declare -f build)"
+            build() {
+              local pkgname=kwin
+              _upstream_build
+            }
+          fi
+          OVERLAY_FUNCS_EOF
+          } >> ./PKGBUILD
+
+          # Prefer repo-bundled Arch PGP keys; fall back to keyserver only for missing keys
+          shopt -s nullglob
+          for keyfile in keys/pgp/*.asc; do
+            gpg --import "${keyfile}"
+          done
+          source PKGBUILD
+          for key in "${validpgpkeys[@]:-}"; do
+            [[ -z "${key}" ]] && continue
+            gpg --list-keys "${key}" >/dev/null 2>&1 \
+              || gpg --keyserver hkps://keyserver.ubuntu.com --recv-keys "${key}"
+          done
+
+          makepkg -s --noconfirm
+          ccache -s
+          BUILDER_EOF
+          mkdir -p out-kwin
+          cp /tmp/kwin-build/*.pkg.tar.zst out-kwin/
+
+      - name: Upload kwin package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-kwin
+          path: out-kwin/*.pkg.tar.zst
+          if-no-files-found: error
+
+  publish-repo:
+    needs: [check-updates, build-amdgpu, build-kwin]
+    if: |
+      always() &&
+      (needs.build-amdgpu.result == 'success' || needs.build-kwin.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Install publishing tools
+        run: |
+          if grep -qE '^#?ParallelDownloads' /etc/pacman.conf; then
+            sed -i 's/^#\?ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+          else
+            sed -i '/^\[options\]/a ParallelDownloads = 10' /etc/pacman.conf
+          fi
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed github-cli gnupg libarchive
+
+      - name: Download built packages
+        uses: actions/download-artifact@v4
+        with:
+          path: incoming
+          merge-multiple: true
+
+      - name: Import GPG key
+        id: import_gpg
+        if: ${{ secrets.REPO_GPG_PRIVATE_KEY != '' }}
+        uses: crazy-max/ghaction-import-gpg@v7
+        with:
+          gpg_private_key: ${{ secrets.REPO_GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.REPO_GPG_PASSPHRASE }}
+
+      - name: Sign packages and update Pacman repo DB
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEY_FPR: ${{ steps.import_gpg.outputs.fingerprint }}
+        run: |
+          set -euo pipefail
+          mkdir -p repo-work
+          cp incoming/*.pkg.tar.zst repo-work/
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release download "${RELEASE_TAG}" \
+              --pattern "${REPO_NAME}.db.tar.zst" \
+              --pattern "${REPO_NAME}.files.tar.zst" \
+              --dir repo-work || true
+          fi
+
+          SIGN_ARGS=()
+          if [[ -n "${KEY_FPR}" ]]; then
+            for pkg in repo-work/*.pkg.tar.zst; do
+              gpg --batch --yes --detach-sign -u "${KEY_FPR}" "${pkg}"
+            done
+            SIGN_ARGS=(--sign --key "${KEY_FPR}")
+          else
+            echo "::warning::REPO_GPG_PRIVATE_KEY secret is not set; publishing unsigned packages."
+          fi
+
+          cd repo-work
+          repo-add -R "${SIGN_ARGS[@]}" "${REPO_NAME}.db.tar.zst" *.pkg.tar.zst
+
+          # repo-add creates symlinks for .db/.files; replace them with real copies for GitHub Releases
+          cp --remove-destination "${REPO_NAME}.db.tar.zst" "${REPO_NAME}.db"
+          cp --remove-destination "${REPO_NAME}.files.tar.zst" "${REPO_NAME}.files"
+          [[ -f "${REPO_NAME}.db.tar.zst.sig" ]] && cp --remove-destination "${REPO_NAME}.db.tar.zst.sig" "${REPO_NAME}.db.sig"
+          [[ -f "${REPO_NAME}.files.tar.zst.sig" ]] && cp --remove-destination "${REPO_NAME}.files.tar.zst.sig" "${REPO_NAME}.files.sig"
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Arch Linux PSR-SU Custom Repository
+          body: Automated pacman repository for patched amdgpu (linux-cachyos) and kwin-psrsu.
+          files: |
+            repo-work/*.pkg.tar.zst
+            repo-work/*.sig
+            repo-work/${{ env.REPO_NAME }}.db
+            repo-work/${{ env.REPO_NAME }}.db.tar.zst
+            repo-work/${{ env.REPO_NAME }}.files
+            repo-work/${{ env.REPO_NAME }}.files.tar.zst
+
+      - name: Prune stale release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          declare -A KEEP_ASSETS=()
+          while IFS= read -r pkgfile; do
+            [[ -z "${pkgfile}" ]] && continue
+            KEEP_ASSETS["${pkgfile}"]=1
+            KEEP_ASSETS["${pkgfile}.sig"]=1
+          done < <(bsdtar -xOf "repo-work/${REPO_NAME}.db.tar.zst" '*/desc' | awk '/^%FILENAME%$/{getline; print}')
+
+          while IFS= read -r asset; do
+            [[ -z "${asset}" ]] && continue
+            if [[ "${asset}" == *.pkg.tar.zst || "${asset}" == *.pkg.tar.zst.sig ]]; then
+              if [[ -z "${KEEP_ASSETS[${asset}]:-}" ]]; then
+                echo "Pruning stale release asset: ${asset}"
+                gh release delete-asset "${RELEASE_TAG}" "${asset}" --yes
+              fi
+            fi
+          done < <(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')

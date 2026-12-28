@@ -1,0 +1,517 @@
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -4259,18 +4259,6 @@
+ 			stream_update_needed = true;
+ 		}
+ 
+-		/*
+-		 * If FreeSync state on the stream has changed then we need to
+-		 * re-adjust the min/max bounds now that DC doesn't handle this
+-		 * as part of commit.
+-		 */
+-		if (amdgpu_dm_is_dc_timing_adjust_needed(dm_old_crtc_state, acrtc_state)) {
+-			spin_lock_irqsave(&pcrtc->dev->event_lock, flags);
+-			dc_stream_adjust_vmin_vmax(
+-				dm->dc, acrtc_state->stream,
+-				&acrtc_attach->dm_irq_params.vrr_params.adjust);
+-			spin_unlock_irqrestore(&pcrtc->dev->event_lock, flags);
+-		}
+ 		mutex_lock(&dm->dc_lock);
+ 		/*
+ 		 * Tearing (immediate) flips cannot work with panel self-refresh
+@@ -5460,6 +5448,38 @@
+ 	}
+ 
+ 	/**
++	 * Block and drain queued VUPDATE vmin/vmax work before updating
++	 * stream/VRR IRQ parameters so stale adjustments cannot cross a VRR
++	 * transition or race with PSR disable/enable.
++	 */
++	{
++		bool flush_vmin_vmax = false;
++
++		spin_lock_irqsave(&adev_to_drm(adev)->event_lock, flags);
++		for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
++			struct amdgpu_crtc *acrtc = to_amdgpu_crtc(crtc);
++
++			dm_old_crtc_state = to_dm_crtc_state(old_crtc_state);
++			dm_new_crtc_state = to_dm_crtc_state(new_crtc_state);
++			if (acrtc->dm_irq_params.vmin_vmax_blocked ||
++			    drm_atomic_crtc_needs_modeset(new_crtc_state) ||
++			    old_crtc_state->active != new_crtc_state->active ||
++			    old_crtc_state->vrr_enabled != new_crtc_state->vrr_enabled ||
++			    dm_old_crtc_state->freesync_config.state !=
++				    dm_new_crtc_state->freesync_config.state ||
++			    (dm_new_crtc_state->stream &&
++			     dm_new_crtc_state->stream->adjust.timing_adjust_pending)) {
++				acrtc->dm_irq_params.vmin_vmax_blocked = true;
++				flush_vmin_vmax = true;
++			}
++		}
++		spin_unlock_irqrestore(&adev_to_drm(adev)->event_lock, flags);
++
++		if (flush_vmin_vmax && dm->vmin_vmax_wq)
++			flush_workqueue(dm->vmin_vmax_wq);
++	}
++
++	/**
+ 	 * Enable interrupts for CRTCs that are newly enabled or went through
+ 	 * a modeset. It was intentionally deferred until after the front end
+ 	 * state was modified to wait until the OTG was on and so the IRQ
+@@ -5538,6 +5558,76 @@
+ 	}
+ 
+ 	amdgpu_dm_mod_power_setup_streams(state, dm);
++
++	/*
++	 * Program VRR vmin/vmax timing bounds and reconcile PSR/Replay VRR
++	 * blockers after stream power setup and before resuming self-refresh,
++	 * including commits with no plane updates.
++	 */
++	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
++		struct amdgpu_crtc *acrtc = to_amdgpu_crtc(crtc);
++		bool old_vrr_active, new_vrr_active, timing_adjust_needed;
++		bool adjust_ok = true;
++		struct dc_crtc_timing_adjust adjust;
++
++		dm_old_crtc_state = to_dm_crtc_state(old_crtc_state);
++		dm_new_crtc_state = to_dm_crtc_state(new_crtc_state);
++		old_vrr_active = old_crtc_state->active &&
++				 amdgpu_dm_crtc_vrr_active(dm_old_crtc_state);
++		new_vrr_active = new_crtc_state->active &&
++				 amdgpu_dm_crtc_vrr_active(dm_new_crtc_state);
++
++		if (!new_crtc_state->active || !dm_new_crtc_state->stream) {
++			spin_lock_irqsave(&adev_to_drm(adev)->event_lock, flags);
++			acrtc->dm_irq_params.vmin_vmax_blocked = false;
++			spin_unlock_irqrestore(&adev_to_drm(adev)->event_lock, flags);
++			continue;
++		}
++
++		if (new_vrr_active && drm_atomic_crtc_needs_modeset(new_crtc_state)) {
++			scoped_guard(mutex, &dm->dc_lock) {
++				dc_exit_ips_for_hw_access(dm->dc);
++				amdgpu_dm_psr_set_event(dm, dm_new_crtc_state->stream, true,
++							psr_event_vrr_transition, true);
++				amdgpu_dm_replay_set_event(dm, dm_new_crtc_state->stream, true,
++							   replay_event_vrr, true);
++			}
++		}
++
++		timing_adjust_needed =
++			amdgpu_dm_is_dc_timing_adjust_needed(dm_old_crtc_state,
++							     dm_new_crtc_state);
++		if (timing_adjust_needed) {
++			spin_lock_irqsave(&adev_to_drm(adev)->event_lock, flags);
++			adjust = acrtc->dm_irq_params.vrr_params.adjust;
++			spin_unlock_irqrestore(&adev_to_drm(adev)->event_lock, flags);
++
++			scoped_guard(mutex, &dm->dc_lock) {
++				adjust_ok = dc_stream_adjust_vmin_vmax(
++					dm->dc, dm_new_crtc_state->stream, &adjust);
++			}
++		}
++
++		if (!new_vrr_active && adjust_ok &&
++		    !dm_new_crtc_state->stream->adjust.timing_adjust_pending &&
++		    (old_vrr_active || timing_adjust_needed)) {
++			scoped_guard(mutex, &dm->dc_lock) {
++				dc_exit_ips_for_hw_access(dm->dc);
++				amdgpu_dm_psr_set_event(dm, dm_new_crtc_state->stream, false,
++							psr_event_vrr_transition, false);
++				amdgpu_dm_replay_set_event(dm, dm_new_crtc_state->stream, false,
++							   replay_event_vrr, false);
++			}
++		}
++
++		if (acrtc->dm_irq_params.vmin_vmax_blocked && adjust_ok &&
++		    !dm_new_crtc_state->stream->adjust.timing_adjust_pending) {
++			spin_lock_irqsave(&adev_to_drm(adev)->event_lock, flags);
++			acrtc->dm_irq_params.vmin_vmax_blocked = false;
++			spin_unlock_irqrestore(&adev_to_drm(adev)->event_lock, flags);
++		}
++	}
++
+ 	amdgpu_dm_resume_self_refresh(state, dm, dc_state);
+ 
+ 	for_each_new_crtc_in_state(state, crtc, new_crtc_state, j)
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_backlight.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_backlight.c
+@@ -387,33 +387,27 @@
+ 		reallow_idle = true;
+ 	}
+ 
+-	if (caps->aux_support) {
+-		rc = mod_power_set_backlight_nits(dm->power_module, stream, brightness,
+-			AUX_BL_DEFAULT_TRANSITION_TIME_MS, false, true);
+-	} else {
+-		/* power module uses millipercent */
+-		rc = mod_power_set_backlight_percent(dm->power_module, stream,
+-						     millipercent, 0, false);
+-	}
+-
+ 	/*
+ 	 * Some kms clients create a ramped backlight transition effect
+ 	 * by rapidly changing the backlight. Yet we must wait on dmcub
+-	 * fw to exit psr/replay before programming backlight. To
+-	 * prevent lag, keep disable psr/replay and let the next atomic
++	 * fw to exit psr/replay before programming backlight. Hold the
++	 * blocker across AUX/PWM programming and let the next atomic
+ 	 * flip clear the event.
+-	 *
+-	 * ToDo: use ISM to handle rapidly backlight change
+-	 *
+-	 * Rapidly backlight change is similar to rapidly cursor events,
+-	 * which is now handled by ISM. ISM can delay the event until system
+-	 * is really idle, so we may use ISM to handle backlight change as well.
+ 	 */
+ 	amdgpu_dm_psr_set_event(dm, stream, true,
+ 		psr_event_hw_programming, true);
+ 	amdgpu_dm_replay_set_event(dm, stream, true,
+ 		replay_event_hw_programming, true);
+ 
++	if (caps->aux_support) {
++		rc = mod_power_set_backlight_nits(dm->power_module, stream, brightness,
++			AUX_BL_DEFAULT_TRANSITION_TIME_MS, false, true);
++	} else {
++		/* power module uses millipercent */
++		rc = mod_power_set_backlight_percent(dm->power_module, stream,
++						     millipercent, 0, false);
++	}
++
+ 	if (dm->dc->caps.ips_support && reallow_idle)
+ 		dc_allow_idle_optimizations(dm->dc, true);
+ 
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_freesync.c
+@@ -452,14 +452,10 @@
+ 		drm_crtc_vblank_put(new_state->base.crtc);
+ 		drm_dbg_driver(new_state->base.crtc->dev, "%s: crtc=%u VRR on->off: Drop vblank ref\n",
+ 				 __func__, new_state->base.crtc->base.id);
+-
+-		scoped_guard(mutex, &dm->dc_lock) {
+-			dc_exit_ips_for_hw_access(dm->dc);
+-			amdgpu_dm_psr_set_event(dm, new_state->stream, false,
+-				psr_event_vrr_transition, false);
+-			amdgpu_dm_replay_set_event(dm, new_state->stream, false,
+-				replay_event_vrr, false);
+-		}
++		/*
++		 * Keep PSR/Replay VRR blockers asserted until fixed-refresh
++		 * vmin/vmax bounds are programmed in hardware.
++		 */
+ 	}
+ }
+ EXPORT_IF_KUNIT(amdgpu_dm_handle_vrr_transition);
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq.c
+@@ -2061,7 +2061,8 @@
+ 					     &acrtc->dm_irq_params.vrr_params);
+ 
+ 		/* update vmin_vmax only if freesync is enabled, or only if PSR and REPLAY are disabled */
+-		if (fs_active_var_en || (!fs_active_var_en && !replay_en && !psr_en)) {
++		if (!acrtc->dm_irq_params.vmin_vmax_blocked &&
++		    (fs_active_var_en || (!fs_active_var_en && !replay_en && !psr_en))) {
+ 			schedule_dc_vmin_vmax(adev, acrtc->dm_irq_params.stream,
+ 					&acrtc->dm_irq_params.vrr_params.adjust);
+ 		}
+@@ -2172,7 +2173,8 @@
+ 				acrtc->dm_irq_params.stream,
+ 				&acrtc->dm_irq_params.vrr_params);
+ 
+-			if (fs_active_var_en || (!fs_active_var_en && !replay_en && !psr_en)) {
++			if (!acrtc->dm_irq_params.vmin_vmax_blocked &&
++			    (fs_active_var_en || (!fs_active_var_en && !replay_en && !psr_en))) {
+ 				schedule_dc_vmin_vmax(adev,
+ 					acrtc->dm_irq_params.stream,
+ 					&acrtc->dm_irq_params.vrr_params.adjust);
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq_params.h
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_irq_params.h
+@@ -35,6 +35,7 @@
+ 	struct dc_stream_state *stream;
+ 	int active_planes;
+ 	bool allow_sr_entry;
++	bool vmin_vmax_blocked;
+ 	struct mod_freesync_config freesync_config;
+ 
+ #ifdef CONFIG_DEBUG_FS
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_psr.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_psr.c
+@@ -57,8 +57,7 @@
+ 	if (amdgpu_dc_debug_mask & DC_DISABLE_PSR_SU)
+ 		return false;
+ 
+-	/* Temporarily disable PSR-SU to avoid glitches */
+-	return false;
++	return true;
+ }
+ EXPORT_IF_KUNIT(link_supports_psrsu);
+ 
+@@ -185,10 +184,6 @@
+ 	if (!mod_power_get_psr_event(dm->power_module, stream, &psr_events))
+ 		return false;
+ 
+-	/* If all events already in desired state, return true. */
+-	if ((psr_events & event) == (set_event ? event : 0))
+-		return true;
+-
+ 	return mod_power_set_psr_event(dm->power_module, stream,
+ 				       set_event, event, wait_for_disable);
+ }
+--- a/drivers/gpu/drm/amd/display/dc/dce/dmub_psr.c
++++ b/drivers/gpu/drm/amd/display/dc/dce/dmub_psr.c
+@@ -176,7 +176,7 @@
+ /*
+  * Enable/Disable PSR.
+  */
+-static void dmub_psr_enable(struct dmub_psr *dmub, bool enable, bool wait, uint8_t panel_inst)
++static bool dmub_psr_enable(struct dmub_psr *dmub, bool enable, bool wait, uint8_t panel_inst)
+ {
+ 	union dmub_rb_cmd cmd;
+ 	struct dc_context *dc = dmub->ctx;
+@@ -196,18 +196,19 @@
+ 
+ 	cmd.psr_enable.header.payload_bytes = 0; // Send header only
+ 
+-	dc_wake_and_execute_dmub_cmd(dc->dmub_srv->ctx, &cmd, DM_DMUB_WAIT_TYPE_WAIT);
++	if (!dc_wake_and_execute_dmub_cmd(dc->dmub_srv->ctx, &cmd, DM_DMUB_WAIT_TYPE_WAIT))
++		return false;
+ 
+ 	/* Below loops 1000 x 500us = 500 ms.
+ 	 *  Exit PSR may need to wait 1-2 frames to power up. Timeout after at
+ 	 *  least a few frames. Should never hit the max retry assert below.
+ 	 */
+ 	if (wait) {
+-		for (retry_count = 0; retry_count <= 1000; retry_count++) {
++		for (retry_count = 0; retry_count < 1000; retry_count++) {
+ 			dmub_psr_get_state(dmub, &state, panel_inst);
+ 
+ 			if (enable) {
+-				if (state != PSR_STATE0)
++				if (state != PSR_STATE0 && state != PSR_STATE_INVALID)
+ 					break;
+ 			} else {
+ 				if (state == PSR_STATE0)
+@@ -219,9 +220,13 @@
+ 		}
+ 
+ 		/* assert if max retry hit */
+-		if (retry_count >= 1000)
++		if (retry_count == 1000) {
+ 			ASSERT(0);
++			return false;
++		}
+ 	}
++
++	return true;
+ }
+ 
+ /*
+--- a/drivers/gpu/drm/amd/display/dc/dce/dmub_psr.h
++++ b/drivers/gpu/drm/amd/display/dc/dce/dmub_psr.h
+@@ -40,7 +40,7 @@
+ struct dmub_psr_funcs {
+ 	bool (*psr_copy_settings)(struct dmub_psr *dmub, struct dc_link *link,
+ 	struct psr_context *psr_context, uint8_t panel_inst);
+-	void (*psr_enable)(struct dmub_psr *dmub, bool enable, bool wait,
++	bool (*psr_enable)(struct dmub_psr *dmub, bool enable, bool wait,
+ 	uint8_t panel_inst);
+ 	void (*psr_get_state)(struct dmub_psr *dmub, enum dc_psr_state *dc_psr_state,
+ 	uint8_t panel_inst);
+--- a/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_irq_handler.c
++++ b/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_irq_handler.c
+@@ -167,9 +167,10 @@
+ 			/* PSR error, disable and re-enable PSR */
+ 			if (link->psr_settings.psr_allow_active) {
+ 				allow_active = false;
+-				edp_set_psr_allow_active(link, &allow_active, true, false, NULL);
+-				allow_active = true;
+-				edp_set_psr_allow_active(link, &allow_active, true, false, NULL);
++				if (edp_set_psr_allow_active(link, &allow_active, true, false, NULL)) {
++					allow_active = true;
++					edp_set_psr_allow_active(link, &allow_active, true, false, NULL);
++				}
+ 			}
+ 
+ 			return true;
+--- a/drivers/gpu/drm/amd/display/dc/link/protocols/link_edp_panel_control.c
++++ b/drivers/gpu/drm/amd/display/dc/link/protocols/link_edp_panel_control.c
+@@ -611,18 +611,22 @@
+ 
+ 	/* Enable or Disable PSR */
+ 	if (allow_active && link->psr_settings.psr_allow_active != *allow_active) {
+-		link->psr_settings.psr_allow_active = *allow_active;
++		bool target_active = *allow_active;
+ 
+-		if (!link->psr_settings.psr_allow_active)
++		if (!target_active)
+ 			dc_z10_restore(dc);
+ 
+-		if (psr != NULL && link->psr_settings.psr_feature_enabled)
+-			psr->funcs->psr_enable(psr, link->psr_settings.psr_allow_active, wait, (uint8_t)panel_inst);
+-		else if ((dmcu != NULL && dmcu->funcs->is_dmcu_initialized(dmcu)) &&
+-			link->psr_settings.psr_feature_enabled)
+-			dmcu->funcs->set_psr_enable(dmcu, link->psr_settings.psr_allow_active, wait);
+-		else
++		if (psr != NULL && link->psr_settings.psr_feature_enabled) {
++			if (!psr->funcs->psr_enable(psr, target_active, wait, (uint8_t)panel_inst))
++				return false;
++		} else if ((dmcu != NULL && dmcu->funcs->is_dmcu_initialized(dmcu)) &&
++			link->psr_settings.psr_feature_enabled) {
++			dmcu->funcs->set_psr_enable(dmcu, target_active, wait);
++		} else {
+ 			return false;
++		}
++
++		link->psr_settings.psr_allow_active = target_active;
+ 	}
+ 	return true;
+ }
+@@ -871,6 +875,10 @@
+ 	 */
+ 	psr_context->psr_level.bits.DISABLE_PSR_ENTRY_ABORT = 1;
+ 
++	/* Allow PSR_DISABLE to abort PSR-SU entry instead of livelocking in STATE2b */
++	if (link->psr_settings.psr_version == DC_PSR_VERSION_SU_1)
++		psr_context->psr_level.bits.DISABLE_PSR_ENTRY_ABORT = 0;
++
+ 	/* Disable ALPM first for compatible non-ALPM panel now */
+ 	psr_context->psr_level.bits.DISABLE_ALPM = 0;
+ 	psr_context->psr_level.bits.ALPM_DEFAULT_PD_MODE = 1;
+--- a/drivers/gpu/drm/amd/display/dmub/src/dmub_dcn31.c
++++ b/drivers/gpu/drm/amd/display/dmub/src/dmub_dcn31.c
+@@ -332,8 +332,18 @@
+ 	return test.all == reg.all;
+ }
+ 
++static bool dmub_dcn31_use_gpint_scratch8(struct dmub_srv *dmub)
++{
++	return dmub->asic == DMUB_ASIC_DCN314 &&
++	       dmub->fw_version == DMUB_FW_VERSION(8, 0, 101);
++}
++
+ uint32_t dmub_dcn31_get_gpint_response(struct dmub_srv *dmub)
+ {
++	if (dmub_dcn31_use_gpint_scratch8(dmub) &&
++	    dmub_dcn31_get_fw_boot_option(dmub).bits.gpint_scratch8)
++		return REG_READ(DMCUB_SCRATCH8);
++
+ 	return REG_READ(DMCUB_SCRATCH7);
+ }
+ 
+@@ -383,6 +393,7 @@
+ 
+ 	boot_options.bits.sel_mux_phy_c_d_phy_f_g = (dmub->asic == DMUB_ASIC_DCN31B) ? 1 : 0;
+ 	boot_options.bits.disable_dpia_bw_allocation = params->disable_dpia_bw_allocation;
++	boot_options.bits.gpint_scratch8 = dmub_dcn31_use_gpint_scratch8(dmub);
+ 
+ 	REG_WRITE(DMCUB_SCRATCH14, boot_options.all);
+ }
+--- a/drivers/gpu/drm/amd/display/modules/power/power.c
++++ b/drivers/gpu/drm/amd/display/modules/power/power.c
+@@ -326,7 +326,14 @@
+ 		// initialize cached PSR params to something "safe" (something that is
+ 		// consistent with disabled PSR state)
+ 		core_power->map[core_power->num_entities].psr_enabled = 0;
+-		core_power->map[core_power->num_entities].psr_events = psr_event_vsync;
++		core_power->map[core_power->num_entities].psr_transition_pending = false;
++		/* SU streams do not receive the PSR1 vsync unblock. */
++		core_power->map[core_power->num_entities].psr_events =
++			(caps && caps->psr_version == 2) ? 0 : psr_event_vsync;
++		if (caps && caps->psr_version == 2)
++			pr_info_once("amdgpu: PSR-SU stream initialized, y_granularity=%u psr_events=%#x\n",
++				     caps->su_y_granularity,
++				     core_power->map[core_power->num_entities].psr_events);
+ 		core_power->map[core_power->num_entities].psr_power_opt = 0;
+ 		core_power->map[core_power->num_entities].replay_events = replay_event_vsync;
+ 		core_power->num_entities++;
+@@ -386,6 +393,7 @@
+ 
+ 		// copy over cached parameters in case they map to PSR capable display
+ 		core_power->map[i].psr_enabled = core_power->map[i + 1].psr_enabled;
++		core_power->map[i].psr_transition_pending = core_power->map[i + 1].psr_transition_pending;
+ 		core_power->map[i].psr_events = core_power->map[i + 1].psr_events;
+ 		core_power->map[i].psr_power_opt = core_power->map[i + 1].psr_power_opt;
+ 		core_power->map[i].replay_events = core_power->map[i + 1].replay_events;
+--- a/drivers/gpu/drm/amd/display/modules/power/power_abm.c
++++ b/drivers/gpu/drm/amd/display/modules/power/power_abm.c
+@@ -986,15 +986,9 @@
+ 	params.bits.frame_ramp = frame_ramp;
+ 	link = dc_stream_get_link(stream);
+ 
+-	mod_power_set_psr_event(&core_power->mod_public, stream, true, psr_event_hw_programming, true);
+-	mod_power_set_replay_event(&core_power->mod_public, stream, true, replay_event_hw_programming, true);
+-
+ 	backlight_level_params->frame_ramp = params.u32All;
+ 	retv = dc_link_set_backlight_level(link, backlight_level_params);
+ 
+-	mod_power_set_psr_event(&core_power->mod_public, stream, false, psr_event_hw_programming, false);
+-	mod_power_set_replay_event(&core_power->mod_public, stream, false, replay_event_hw_programming, false);
+-
+ 	return retv;
+ }
+ 
+--- a/drivers/gpu/drm/amd/display/modules/power/power_helpers.h
++++ b/drivers/gpu/drm/amd/display/modules/power/power_helpers.h
+@@ -69,6 +69,7 @@
+ 
+ 	/*PSR cached properties*/
+ 	bool psr_enabled;
++	bool psr_transition_pending;
+ 	unsigned int psr_events;
+ 	unsigned int psr_power_opt;
+ 	unsigned int replay_events;
+--- a/drivers/gpu/drm/amd/display/modules/power/power_psr.c
++++ b/drivers/gpu/drm/amd/display/modules/power/power_psr.c
+@@ -223,10 +223,12 @@
+ 							"set psr enable: BEGIN WAIT: psr_enable=%d",
+ 							(int)psr_enable);
+ 
+-		for (retry_count = 0; retry_count <= max_retry; retry_count++) {
+-			dc_link_get_psr_state(link, &state);
+-			if (psr_enable) {
++		for (retry_count = 0; retry_count < max_retry; retry_count++) {
++			if (!dc_link_get_psr_state(link, &state)) {
++				state = PSR_STATE_INVALID;
++			} else if (psr_enable) {
+ 				if (state != PSR_STATE0 &&
++						state != PSR_STATE_INVALID &&
+ 						(!force_static || state == PSR_STATE3))
+ 					break;
+ 			} else {
+@@ -242,12 +244,16 @@
+ 							(int)psr_enable);
+ 
+ 		/* assert if max retry hit */
+-		if (retry_count >= max_retry) {
++		if (retry_count == max_retry) {
+ 			ASSERT(0);
+ 			DC_TRACE_LEVEL_MESSAGE(DAL_TRACE_LEVEL_ERROR,
+ 								WPP_BIT_FLAG_Firmware_PsrState,
+ 								"set psr enable: ERROR: retry_count=%u: Unexpectedly long wait for PSR state change.",
+ 								retry_count);
++			link->psr_settings.psr_allow_active =
++				(state != PSR_STATE0 && state != PSR_STATE_INVALID) ?
++				true : !psr_enable;
++			return false;
+ 		}
+ 	} else {
+ 		DC_TRACE_LEVEL_MESSAGE(DAL_TRACE_LEVEL_INFORMATION,
+@@ -381,9 +387,14 @@
+ 						(int)psr_enable_request);
+ 	mod_power_psr_set_power_opt(mod_power, stream, active_psr_events, psr_enable_request);
+ 
+-	if (core_power->map[stream_index].psr_enabled != psr_enable_request || force_static) {
+-		if (set_psr_enable(mod_power, stream, psr_enable_request, wait, force_static))
+-			core_power->map[stream_index].psr_enabled = psr_enable_request;
++	if (core_power->map[stream_index].psr_enabled != psr_enable_request ||
++	    core_power->map[stream_index].psr_transition_pending || force_static) {
++		if (!set_psr_enable(mod_power, stream, psr_enable_request, wait, force_static)) {
++			core_power->map[stream_index].psr_transition_pending = true;
++			return false;
++		}
++		core_power->map[stream_index].psr_enabled = psr_enable_request;
++		core_power->map[stream_index].psr_transition_pending = false;
+ 	}
+ 
+ 	return true;

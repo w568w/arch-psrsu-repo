@@ -1,0 +1,26 @@
+_rebuild_booster() {
+  local pkgbase_file kdir kver
+  for pkgbase_file in /usr/lib/modules/*/pkgbase; do
+    [[ -f "${pkgbase_file}" ]] || continue
+    if [[ "$(<"${pkgbase_file}")" == "linux-cachyos" ]]; then
+      kdir="${pkgbase_file%/pkgbase}"
+      kver="${kdir##*/}"
+      depmod "${kver}"
+      if [[ -f "${kdir}/vmlinuz" && -x /usr/share/libalpm/scripts/booster-install ]]; then
+        printf 'usr/lib/modules/%s/vmlinuz\n' "${kver}" | /usr/share/libalpm/scripts/booster-install
+      fi
+    fi
+  done
+}
+
+post_install() {
+  _rebuild_booster
+}
+
+post_upgrade() {
+  _rebuild_booster
+}
+
+post_remove() {
+  _rebuild_booster
+}

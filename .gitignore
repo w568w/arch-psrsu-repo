@@ -1,0 +1,12 @@
+*.pkg.tar.*
+*.sig
+*.db
+*.db.tar.*
+*.files
+*.files.tar.*
+src/
+pkg/
+linux-src/
+kwin-upstream/
+*.log
+*.key
