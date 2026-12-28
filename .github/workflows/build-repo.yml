@@ -293,6 +293,7 @@ jobs:
     permissions:
       contents: write
     env:
+      GH_REPO: ${{ github.repository }}
       HAS_GPG_KEY: ${{ secrets.REPO_GPG_PRIVATE_KEY != '' }}
     container:
       image: archlinux:base-devel
@@ -384,6 +385,7 @@ jobs:
             KEEP_ASSETS["${pkgfile}.sig"]=1
           done < <(bsdtar -xOf "repo-work/${REPO_NAME}.db.tar.zst" '*/desc' | awk '/^%FILENAME%$/{getline; print}')
 
+          RELEASE_ASSETS="$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')"
           while IFS= read -r asset; do
             [[ -z "${asset}" ]] && continue
             if [[ "${asset}" == *.pkg.tar.zst || "${asset}" == *.pkg.tar.zst.sig ]]; then
@@ -392,4 +394,4 @@ jobs:
                 gh release delete-asset "${RELEASE_TAG}" "${asset}" --yes
               fi
             fi
-          done < <(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')
+          done <<< "${RELEASE_ASSETS}"
