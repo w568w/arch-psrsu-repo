@@ -12,6 +12,8 @@ OVERRIDE_AMDGPU_PKGREL="${OVERRIDE_AMDGPU_PKGREL:-}"
 OVERRIDE_KWIN_REL="${OVERRIDE_KWIN_REL:-}"
 CACHYOS_MIRROR_HOSTS=("${CACHYOS_MIRROR_HOST:-cdn77.cachyos.org}" "us.cachyos.org")
 ARCH_API_HOST="${ARCH_API_HOST:-archlinux.org}"
+ARCH_MIRROR_HOSTS=("${ARCH_MIRROR_HOST:-geo.mirror.pkgbuild.com}" "fastly.mirror.pkgbuild.com")
+CURL_OPTS=(-fsSL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 10 --max-time 30)
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -21,7 +23,7 @@ DB_FILE="${TMP_DIR}/cachyos-znver4.db"
 FETCHED_DB=false
 for host in "${CACHYOS_MIRROR_HOSTS[@]}"; do
   db_url="$(printf '%s://%s/repo/x86_64_v4/cachyos-znver4/cachyos-znver4.db' "https" "${host}")"
-  if curl -fsSL --retry 2 --connect-timeout 10 "${db_url}" -o "${DB_FILE}"; then
+  if curl "${CURL_OPTS[@]}" "${db_url}" -o "${DB_FILE}"; then
     FETCHED_DB=true
     break
   fi
@@ -40,14 +42,33 @@ if [[ -z "${LINUX_VER}" ]]; then
   exit 1
 fi
 
-# 2. Fetch extra/kwin version from Arch Linux official JSON API
-KWIN_API_URL="$(printf '%s://%s/packages/extra/x86_64/kwin/json/' "https" "${ARCH_API_HOST}")"
-KWIN_VER="$(
-  curl -fsSL --retry 2 --connect-timeout 10 "${KWIN_API_URL}" \
-    | jq -r 'if (.epoch // 0) > 0 then "\(.epoch):\(.pkgver)-\(.pkgrel)" else "\(.pkgver)-\(.pkgrel)" end'
-)"
-if [[ -z "${KWIN_VER}" || "${KWIN_VER}" == "null-null" ]]; then
-  echo "ERROR: failed to parse extra/kwin version from Arch Linux JSON API" >&2
+# 2. Fetch extra/kwin version from Arch Linux JSON API v1, falling back to extra.db mirrors
+KWIN_VER=""
+KWIN_API_URL="$(printf '%s://%s/api/v1/packages/extra/x86_64/kwin/' "https" "${ARCH_API_HOST}")"
+if KWIN_JSON="$(curl "${CURL_OPTS[@]}" "${KWIN_API_URL}")"; then
+  KWIN_VER="$(
+    jq -r 'if (.epoch // 0) > 0 then "\(.epoch):\(.pkgver)-\(.pkgrel)" else "\(.pkgver)-\(.pkgrel)" end' <<< "${KWIN_JSON}" 2>/dev/null || true
+  )"
+  [[ "${KWIN_VER}" == "null-null" ]] && KWIN_VER=""
+fi
+
+if [[ -z "${KWIN_VER}" ]]; then
+  echo "WARN: Arch Linux JSON API unavailable, falling back to extra.db mirrors" >&2
+  EXTRA_DB="${TMP_DIR}/extra.db"
+  for host in "${ARCH_MIRROR_HOSTS[@]}"; do
+    extra_url="$(printf '%s://%s/extra/os/x86_64/extra.db' "https" "${host}")"
+    if curl "${CURL_OPTS[@]}" "${extra_url}" -o "${EXTRA_DB}"; then
+      KWIN_VER="$(
+        tar -xOf "${EXTRA_DB}" --wildcards 'kwin-[0-9]*/desc' \
+          | awk '!v && /^%VERSION%$/ {getline; print; v=1}'
+      )"
+      [[ -n "${KWIN_VER}" ]] && break
+    fi
+  done
+fi
+
+if [[ -z "${KWIN_VER}" ]]; then
+  echo "ERROR: failed to parse extra/kwin version from Arch Linux API and mirrors" >&2
   exit 1
 fi
 
@@ -56,7 +77,7 @@ KPKGREL="${LINUX_VER##*-}"
 
 # 3. Resolve matching CachyOS/linux git tag suffix (_tagrel)
 KTAGREL=""
-UPSTREAM_PKGBUILD="$(curl -fsSL https://raw.githubusercontent.com/CachyOS/linux-cachyos/master/linux-cachyos/PKGBUILD || true)"
+UPSTREAM_PKGBUILD="$(curl "${CURL_OPTS[@]}" https://raw.githubusercontent.com/CachyOS/linux-cachyos/master/linux-cachyos/PKGBUILD || true)"
 if [[ -n "${UPSTREAM_PKGBUILD}" ]]; then
   PB_VER="$(awk -F= '/^pkgver=/{print $2; exit}' <<< "${UPSTREAM_PKGBUILD}" | tr -d "'\"[:space:]")"
   PB_REL="$(awk -F= '/^pkgrel=/{print $2; exit}' <<< "${UPSTREAM_PKGBUILD}" | tr -d "'\"[:space:]")"
